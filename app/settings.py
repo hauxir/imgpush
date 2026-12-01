@@ -38,6 +38,10 @@ LOCAL_CACHE_MAX_SIZE_MB: int = 2048
 VALID_SIZES: list[int] = []
 
 MAX_SIZE_MB: int = 16
+ALLOW_URL_UPLOAD: bool = True
+ALLOW_PRIVATE_URLS: bool = False
+MAX_CONCURRENT_URL_FETCHES: int = 8
+MAX_CONCURRENT_URL_FETCHES_PER_IP: int = 2
 
 _TRUE_STRINGS = ("true", "1", "yes", "on")
 _FALSE_STRINGS = ("false", "0", "no", "off", "none", "")
@@ -69,7 +73,19 @@ def parse_env_value(default: Any, raw: str, name: str = "setting") -> Any:
     return value
 
 
+def parse_positive_int(value: Any, name: str = "setting") -> int:
+    """Check a setting that counts something there must be at least one of."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    raise ValueError(f"{name} must be a whole number of 1 or more, got {value!r}")
+
+
 for variable in [item for item in globals() if not item.startswith("_") and item.isupper()]:
     env_var = os.getenv(variable)
     if env_var is not None:
         globals()[variable] = parse_env_value(globals()[variable], env_var, variable)
+
+# Zero would refuse every URL upload (and is not a size a thread pool can have);
+# ALLOW_URL_UPLOAD=False is the way to turn them off.
+for _name in ("MAX_CONCURRENT_URL_FETCHES", "MAX_CONCURRENT_URL_FETCHES_PER_IP"):
+    globals()[_name] = parse_positive_int(globals()[_name], _name)

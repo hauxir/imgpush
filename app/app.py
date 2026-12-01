@@ -1,15 +1,22 @@
 import base64
+import collections
+import contextlib
+import functools
 import ipaddress
+import logging
 import os
 import secrets
 import tempfile
-import urllib.request
+from collections.abc import Iterator
 from typing import Any, Optional
 
 import aiofiles
+import anyio
+import anyio.to_thread
 import filetype
 import imgpush
 import settings
+import url_fetch
 import video
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,6 +35,9 @@ app = FastAPI(openapi_url=None)
 BLACK_PIXEL_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 )
+
+logger = logging.getLogger("imgpush")
+
 
 def limit_key_for(address: str) -> str:
     """The key the per-IP limits count an address under.
@@ -59,6 +69,52 @@ app.state.limiter = limiter
 # Rate limiter for failed API key attempts
 _auth_limiter = FixedWindowRateLimiter(MemoryStorage())
 _failed_auth_limit = parse_limit(f"{settings.MAX_API_KEY_ATTEMPTS_PER_MINUTE}/minute")
+
+
+# URL fetches get their own small thread pool so that slow remote servers can
+# only tie up these threads, never the default pool the rest of the app uses.
+# Admission is decided by _url_fetch_slot before a thread is asked for, so this
+# limiter never makes a request queue. Both are per worker process: with N
+# uvicorn workers the service as a whole runs up to N times as many.
+_url_fetch_limiter = anyio.CapacityLimiter(settings.MAX_CONCURRENT_URL_FETCHES)
+_url_fetches_per_ip: collections.Counter[str] = collections.Counter()
+# A slot frees up as soon as any running fetch ends, which is normally a second
+# or two; the fetch deadline is only the worst case.
+_URL_FETCH_RETRY_AFTER = "5"
+
+
+@contextlib.contextmanager
+def _url_fetch_slot(client_ip: str) -> Iterator[None]:
+    """Claim a URL-fetch slot, or fail right away instead of queueing.
+
+    A queue would let one client that points us at slow servers keep every
+    slot busy and make everyone else's requests wait. Only touched from the
+    event loop thread, so the counter needs no lock.
+    """
+    if _url_fetches_per_ip[client_ip] >= settings.MAX_CONCURRENT_URL_FETCHES_PER_IP:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many URL uploads in progress from this address",
+            headers={"Retry-After": _URL_FETCH_RETRY_AFTER},
+        )
+    if _url_fetches_per_ip.total() >= settings.MAX_CONCURRENT_URL_FETCHES:
+        raise HTTPException(
+            status_code=503,
+            detail="Too many URL uploads in progress, try again later",
+            headers={"Retry-After": _URL_FETCH_RETRY_AFTER},
+        )
+    _url_fetches_per_ip[client_ip] += 1
+    try:
+        yield
+    finally:
+        _url_fetches_per_ip[client_ip] -= 1
+        if _url_fetches_per_ip[client_ip] <= 0:
+            del _url_fetches_per_ip[client_ip]
+
+
+def _remove_if_exists(path: str) -> None:
+    if os.path.exists(path):
+        os.remove(path)
 
 
 def check_auth(request: Request, authorization: Optional[str]) -> None:
@@ -159,7 +215,26 @@ async def upload_image(
         try:
             body = await request.json()
             if "url" in body:
-                urllib.request.urlretrieve(body["url"], tmp_filepath)
+                if not settings.ALLOW_URL_UPLOAD:
+                    raise HTTPException(status_code=403, detail="Upload by URL is disabled")
+                client_ip = client_key(request)
+                fetch = functools.partial(
+                    url_fetch.fetch_url_to_file,
+                    body["url"],
+                    tmp_filepath,
+                    settings.MAX_SIZE_MB * 1024 * 1024,
+                    allow_private=settings.ALLOW_PRIVATE_URLS,
+                )
+                try:
+                    with _url_fetch_slot(client_ip):
+                        await anyio.to_thread.run_sync(fetch, limiter=_url_fetch_limiter)
+                except url_fetch.BlockedURLError as exc:
+                    # The client is told only "URL not allowed"; this is where the reason goes.
+                    logger.warning("Refused a URL upload from %s: %s", client_ip, exc)
+                    raise HTTPException(status_code=exc.status_code, detail="URL not allowed") from exc
+                except url_fetch.FetchError as exc:
+                    logger.warning("URL upload from %s failed: %s (%r)", client_ip, exc, exc.__cause__)
+                    raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
             else:
                 raise HTTPException(status_code=400, detail="File is missing!")
             # Pick up remove_bg/autocrop from JSON body
@@ -168,8 +243,10 @@ async def upload_image(
             if autocrop is None:
                 autocrop = body.get("autocrop")
         except HTTPException:
+            _remove_if_exists(tmp_filepath)
             raise
         except Exception:
+            _remove_if_exists(tmp_filepath)
             raise HTTPException(status_code=400, detail="File is missing!")
 
     if imgpush.check_nudity_filter(tmp_filepath):
@@ -179,7 +256,9 @@ async def upload_image(
     file_filetype = filetype.guess_extension(tmp_filepath)
     output_type = (settings.OUTPUT_TYPE or file_filetype or "").replace(".", "")
 
-    should_remove_bg = remove_bg in ("true", True) and settings.ALLOW_REMOVE_BG and not is_svg and file_filetype not in ("mp4",)
+    should_remove_bg = (
+        remove_bg in ("true", True) and settings.ALLOW_REMOVE_BG and not is_svg and file_filetype not in ("mp4",)
+    )
     should_autocrop = autocrop in ("true", True)
 
     if should_remove_bg:

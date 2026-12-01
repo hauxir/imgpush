@@ -2,6 +2,7 @@ import os
 import tempfile
 
 import pytest
+import url_fetch
 
 # Check if ImageMagick is available (required for app import)
 try:
@@ -187,6 +188,125 @@ class TestUploadEndpoint:
         response = client.post("/")
         assert response.status_code == 400
         assert "File is missing" in response.json()["detail"]
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "file:///etc/hostname",
+            "http://127.0.0.1:1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://does-not-exist.invalid/",
+        ],
+    )
+    def test_upload_by_url_rejects_unsafe_urls(self, client, temp_dirs, monkeypatch, url):
+        real_getaddrinfo = url_fetch.socket.getaddrinfo
+
+        def offline_getaddrinfo(host, *args, **kwargs):
+            if isinstance(host, str) and host.endswith(".invalid"):
+                raise url_fetch.socket.gaierror(url_fetch.socket.EAI_NONAME, "Name or service not known")
+            return real_getaddrinfo(host, *args, **kwargs)
+
+        monkeypatch.setattr(url_fetch.socket, "getaddrinfo", offline_getaddrinfo)
+        response = client.post("/", json={"url": url})
+        assert response.status_code == 400
+        assert response.json()["detail"] == "URL not allowed"
+
+    @pytest.mark.parametrize(
+        ("error", "status", "detail"),
+        [
+            (url_fetch.BlockedURLError("internal"), 400, "URL not allowed"),
+            (url_fetch.TooLargeError("Remote file is too large"), 413, "Remote file is too large"),
+            (url_fetch.FetchError("Remote server returned HTTP 404"), 502, "Remote server returned HTTP 404"),
+            (url_fetch.FetchTimeoutError("Fetching the URL took too long"), 504, "Fetching the URL took too long"),
+            (OSError("boom"), 400, "File is missing!"),
+        ],
+    )
+    def test_upload_by_url_failure_removes_partial_download(
+        self, client, temp_dirs, monkeypatch, error, status, detail
+    ):
+        written: list[str] = []
+
+        def partial_fetch(url: object, dest_path: str, max_bytes: int, *, allow_private: bool = False) -> None:
+            with open(dest_path, "wb") as f:
+                f.write(b"partial")
+            written.append(dest_path)
+            raise error
+
+        monkeypatch.setattr(url_fetch, "fetch_url_to_file", partial_fetch)
+        response = client.post("/", json={"url": "https://example.com/x.png"})
+        assert response.status_code == status
+        assert response.json()["detail"] == detail
+        assert len(written) == 1
+        assert not os.path.exists(written[0])
+
+    @pytest.mark.parametrize(("setting", "expected"), [(True, True), (False, False)])
+    def test_upload_by_url_passes_allow_private_setting(self, client, temp_dirs, monkeypatch, setting, expected):
+        seen: list[bool] = []
+
+        def fake_fetch(url: object, dest_path: str, max_bytes: int, *, allow_private: bool = False) -> None:
+            seen.append(allow_private)
+            raise url_fetch.FetchError("stop")
+
+        monkeypatch.setattr("settings.ALLOW_PRIVATE_URLS", setting)
+        monkeypatch.setattr(url_fetch, "fetch_url_to_file", fake_fetch)
+        client.post("/", json={"url": "https://example.com/x.png"})
+        assert seen == [expected]
+
+    def test_upload_by_url_can_be_disabled(self, client, temp_dirs, monkeypatch):
+        called: list[str] = []
+        monkeypatch.setattr(url_fetch, "fetch_url_to_file", lambda *a, **k: called.append("fetch"))
+        monkeypatch.setattr("settings.ALLOW_URL_UPLOAD", False)
+        response = client.post("/", json={"url": "https://example.com/x.png"})
+        assert response.status_code == 403
+        assert response.json() == {"detail": "Upload by URL is disabled"}
+        assert not called
+
+    def test_upload_by_url_rejected_when_all_slots_busy(self, client, temp_dirs, monkeypatch):
+        import collections
+
+        import app as app_module
+
+        called: list[str] = []
+        monkeypatch.setattr(url_fetch, "fetch_url_to_file", lambda *a, **k: called.append("fetch"))
+        monkeypatch.setattr(app_module, "_url_fetches_per_ip", collections.Counter({"a": 2, "b": 2, "c": 2, "d": 2}))
+        monkeypatch.setattr("settings.MAX_CONCURRENT_URL_FETCHES", 8)
+        response = client.post("/", json={"url": "https://example.com/x.png"})
+        assert response.status_code == 503
+        assert response.headers["Retry-After"]
+        assert called == []
+
+    def test_upload_by_url_rejected_when_client_has_too_many_in_flight(self, client, temp_dirs, monkeypatch):
+        import collections
+
+        import app as app_module
+
+        called: list[str] = []
+        monkeypatch.setattr(url_fetch, "fetch_url_to_file", lambda *a, **k: called.append("fetch"))
+        monkeypatch.setattr("settings.MAX_CONCURRENT_URL_FETCHES_PER_IP", 2)
+        monkeypatch.setattr(app_module, "_url_fetches_per_ip", collections.Counter({"testclient": 2}))
+        response = client.post("/", json={"url": "https://example.com/x.png"})
+        assert response.status_code == 429
+        assert called == []
+
+    def test_upload_by_url_releases_slot_afterwards(self, client, temp_dirs, monkeypatch):
+        import app as app_module
+
+        def failing_fetch(*args, **kwargs):
+            raise url_fetch.FetchError("stop")
+
+        monkeypatch.setattr(url_fetch, "fetch_url_to_file", failing_fetch)
+        client.post("/", json={"url": "https://example.com/x.png"})
+        assert not app_module._url_fetches_per_ip
+
+    def test_upload_by_url_logs_why_it_was_refused(self, client, temp_dirs, monkeypatch, caplog):
+        def blocked_fetch(*args, **kwargs):
+            raise url_fetch.BlockedURLError("Host resolves to a non-public address: intranet.example")
+
+        monkeypatch.setattr(url_fetch, "fetch_url_to_file", blocked_fetch)
+        with caplog.at_level("WARNING", logger="imgpush"):
+            response = client.post("/", json={"url": "https://intranet.example/x.png"})
+        assert response.json() == {"detail": "URL not allowed"}
+        assert "Host resolves to a non-public address: intranet.example" in caplog.text
 
     @pytest.mark.parametrize(
         ("address", "key"),
