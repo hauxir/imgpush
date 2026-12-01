@@ -125,6 +125,7 @@ livenessProbe:
 | ------------- | ------------- |------------- |
 | OUTPUT_TYPE  | Same as Input file | An image type supported by imagemagick, e.g. png or jpg |
 | MAX_SIZE_MB  | "16"  | Integer, Max size per uploaded file in megabytes |
+| TRUSTED_PROXIES  | None  | Comma-separated IP addresses or CIDR ranges of the reverse proxies in front of imgpush, e.g. `172.16.0.0/12`. Requests from those addresses are attributed to the client named in their `X-Forwarded-For` header. Without it every request that arrives through a proxy counts as coming from the proxy, so all of its users share one set of per-IP limits. Only list proxies you run: anything listed here can claim any client address. Per-IP limits count an IPv6 client by its /64. |
 | MAX_UPLOADS_PER_DAY  | "1000"  | Integer, max per IP address |
 | MAX_UPLOADS_PER_HOUR  | "100"  | Integer, max per IP address |
 | MAX_UPLOADS_PER_MINUTE  | "20"  | Integer, max per IP address |
