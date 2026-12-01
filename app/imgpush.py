@@ -10,6 +10,7 @@ from typing import Optional, Union
 
 import settings
 from PIL import Image as PILImage
+from PIL import ImageOps
 from storage import get_cache_storage, get_image_storage
 from wand.exceptions import MissingDelegateError
 from wand.image import Image
@@ -195,7 +196,9 @@ def remove_background(filepath: str, autocrop: bool = False) -> None:
     """Remove background from image using rembg, optionally autocrop to content bounds."""
     assert rembg_remove is not None  # guaranteed by startup check
     with PILImage.open(filepath) as img:
-        result = rembg_remove(img, force_return_bytes=False)
+        # PIL ignores EXIF orientation and the PNG we save drops it, so apply it now.
+        oriented = ImageOps.exif_transpose(img)
+        result = rembg_remove(oriented, force_return_bytes=False)
     if not isinstance(result, PILImage.Image):
         raise TypeError(f"rembg returned {type(result).__name__}, expected PIL Image")
 
@@ -232,6 +235,9 @@ def process_image(tmp_filepath: str, output_filename: str, output_type: str, is_
             tmp_output = tmp_filepath + f".out.{output_type}"
             try:
                 with Image(filename=tmp_filepath) as img:
+                    # Rotate pixels to match the EXIF Orientation tag before
+                    # strip() discards it, or phone photos end up sideways.
+                    img.auto_orient()
                     img.strip()
                     if output_type not in ["gif", "webp"]:
                         # Extract first frame for non-animated formats

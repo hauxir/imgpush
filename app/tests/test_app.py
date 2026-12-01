@@ -161,6 +161,29 @@ class TestUploadEndpoint:
         # Verify file was created
         assert os.path.exists(os.path.join(temp_dirs["images"], data["filename"]))
 
+    def test_upload_applies_exif_orientation(self, client, temp_dirs, monkeypatch):
+        """Phone photos store sideways pixels plus an EXIF Orientation tag; the tag must be applied, not just stripped."""
+        import io
+
+        from PIL import Image as PILImage
+
+        monkeypatch.setattr("settings.NUDE_FILTER_MAX_THRESHOLD", None)
+        monkeypatch.setattr("settings.OUTPUT_TYPE", None)
+
+        # 40x20 landscape pixels, Orientation=6 (display rotated 90° clockwise, i.e. 20x40 portrait)
+        exif = PILImage.Exif()
+        exif[0x0112] = 6
+        buf = io.BytesIO()
+        PILImage.new("RGB", (40, 20), "red").save(buf, format="JPEG", exif=exif)
+
+        response = client.post("/", files={"file": ("photo.jpg", buf.getvalue(), "image/jpeg")})
+        assert response.status_code == 200
+        filename = response.json()["filename"]
+
+        with PILImage.open(os.path.join(temp_dirs["images"], filename)) as stored:
+            assert stored.size == (20, 40)
+            assert stored.getexif().get(0x0112, 1) == 1
+
     def test_upload_without_file_returns_400(self, client):
         response = client.post("/")
         assert response.status_code == 400
