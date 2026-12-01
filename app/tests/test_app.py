@@ -24,6 +24,20 @@ def client():
     return TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def fresh_rate_limits():
+    """Start every test with empty rate-limit counters.
+
+    They are module state keyed by client address, and every test client has
+    the same one, so without this the tests share a budget: enough uploads in
+    one minute and an unrelated later test gets 429.
+    """
+    from app import _auth_limiter, limiter
+
+    limiter.reset()
+    _auth_limiter.storage.reset()
+
+
 @pytest.fixture
 def temp_dirs(monkeypatch):
     """Create temporary directories for images and cache."""
@@ -173,6 +187,21 @@ class TestUploadEndpoint:
         response = client.post("/")
         assert response.status_code == 400
         assert "File is missing" in response.json()["detail"]
+
+    @pytest.mark.parametrize(
+        ("address", "key"),
+        [
+            ("203.0.113.7", "203.0.113.7"),
+            ("2a01:4f8:1:2:aaaa:bbbb:cccc:dddd", "2a01:4f8:1:2::/64"),
+            ("2a01:4f8:1:2::1", "2a01:4f8:1:2::/64"),
+            ("::ffff:203.0.113.7", "203.0.113.7"),
+            ("testclient", "testclient"),
+        ],
+    )
+    def test_ipv6_clients_are_counted_by_their_64(self, address, key):
+        from app import limit_key_for
+
+        assert limit_key_for(address) == key
 
     def test_upload_svg_file(self, client, temp_dirs, monkeypatch):
         monkeypatch.setattr("settings.NUDE_FILTER_MAX_THRESHOLD", None)

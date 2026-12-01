@@ -1,4 +1,5 @@
 import base64
+import ipaddress
 import os
 import secrets
 import tempfile
@@ -28,8 +29,31 @@ BLACK_PIXEL_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 )
 
+def limit_key_for(address: str) -> str:
+    """The key the per-IP limits count an address under.
+
+    An IPv6 client is normally handed a whole /64 and can use any address in
+    it, so it is counted by that prefix; per address, the limits would not
+    hold it at all. IPv4 addresses, and anything that isn't an address, are
+    their own key.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.IPv6Network((ip, 64), strict=False))
+    return address
+
+
+def client_key(request: Request) -> str:
+    return limit_key_for(get_remote_address(request))
+
+
 # Rate limiter
-limiter = Limiter(key_func=get_remote_address)
+limiter = Limiter(key_func=client_key)
 app.state.limiter = limiter
 
 # Rate limiter for failed API key attempts
@@ -44,7 +68,7 @@ def check_auth(request: Request, authorization: Optional[str]) -> None:
 
     token = authorization[7:]
     if settings.API_KEY is None or not secrets.compare_digest(token, settings.API_KEY):
-        client_ip = get_remote_address(request)
+        client_ip = client_key(request)
         if not _auth_limiter.hit(_failed_auth_limit, client_ip):
             raise HTTPException(status_code=429, detail="Too many failed attempts")
         raise HTTPException(status_code=403, detail="Invalid API key")
