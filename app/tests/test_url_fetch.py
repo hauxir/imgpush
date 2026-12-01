@@ -112,11 +112,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "file:///etc/hostname")
             self.end_headers()
             return
-        if self.path == "/to-other-port":
-            self.send_response(302)
-            self.send_header("Location", "http://127.0.0.1:1/secret")
-            self.end_headers()
-            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/secret")
@@ -239,30 +234,19 @@ def test_stalled_tls_handshake_hits_overall_deadline(silent_server: int, monkeyp
     assert time.monotonic() - start < _DEADLINE_SLACK
 
 
-def test_dns_lookup_bounded_by_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    release = threading.Event()
+def test_dns_lookup_that_outlasts_the_deadline_is_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The lookup itself cannot be cut short, but nothing is connected to after it.
+    def slow_getaddrinfo(*args: object, **kwargs: object) -> list[object]:
+        time.sleep(1)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
 
-    def hanging_getaddrinfo(*args: object, **kwargs: object) -> list[object]:
-        release.wait(30)
-        return []
-
-    monkeypatch.setattr(url_fetch.socket, "getaddrinfo", hanging_getaddrinfo)
-    monkeypatch.setattr(url_fetch, "FETCH_DEADLINE", 1)
-    start = time.monotonic()
-    try:
-        # A timeout, not a refusal: the lookup never said the host doesn't exist.
-        with tempfile.TemporaryDirectory() as d, pytest.raises(url_fetch.FetchTimeoutError) as exc_info:
-            url_fetch.fetch_url_to_file("http://example.invalid/x.png", os.path.join(d, "out"), 1024)
-        assert time.monotonic() - start < _DEADLINE_SLACK
-        # The caller is told which thread is still out there, so it can hold
-        # the client to account for it.
-        lookup = exc_info.value.pending_lookup
-        assert lookup is not None
-        assert lookup.is_alive()
-    finally:
-        release.set()
-    lookup.join(5)
-    assert not lookup.is_alive()
+    connects: list[object] = []
+    monkeypatch.setattr(url_fetch.socket, "getaddrinfo", slow_getaddrinfo)
+    monkeypatch.setattr(url_fetch.socket.socket, "connect", lambda self, addr: connects.append(addr))
+    monkeypatch.setattr(url_fetch, "FETCH_DEADLINE", 0.5)
+    with tempfile.TemporaryDirectory() as d, pytest.raises(url_fetch.FetchTimeoutError, match="too long"):
+        url_fetch.fetch_url_to_file("http://example.invalid/x.png", os.path.join(d, "out"), 1024)
+    assert connects == []
 
 
 def test_unexpected_failure_is_logged(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
@@ -284,30 +268,6 @@ def test_unresolvable_host_looks_like_a_blocked_one(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(url_fetch.socket, "getaddrinfo", nxdomain)
     with tempfile.TemporaryDirectory() as d, pytest.raises(url_fetch.BlockedURLError):
         url_fetch.fetch_url_to_file("http://does-not-exist.invalid/x.png", os.path.join(d, "out"), 1024)
-
-
-def test_pending_lookups_are_capped(monkeypatch: pytest.MonkeyPatch) -> None:
-    release = threading.Event()
-    started = threading.Semaphore(0)
-
-    def hanging_getaddrinfo(*args: object, **kwargs: object) -> list[object]:
-        started.release()
-        release.wait(30)
-        return []
-
-    monkeypatch.setattr(url_fetch.socket, "getaddrinfo", hanging_getaddrinfo)
-    monkeypatch.setattr(url_fetch, "_lookup_slots", threading.BoundedSemaphore(1))
-    monkeypatch.setattr(url_fetch, "FETCH_DEADLINE", 0.5)
-    try:
-        with tempfile.TemporaryDirectory() as d:
-            for _ in range(2):
-                with pytest.raises(url_fetch.FetchError):
-                    url_fetch.fetch_url_to_file("http://example.invalid/x.png", os.path.join(d, "out"), 1024)
-        # The first lookup is still hanging, so the second never started one.
-        assert started.acquire(timeout=0)
-        assert not started.acquire(timeout=0)
-    finally:
-        release.set()
 
 
 def test_http_error_is_fetch_error(loopback_server: int) -> None:
@@ -361,44 +321,6 @@ def test_deadline_fired_before_finish_is_reported() -> None:
     assert deadline.finish() is True
 
 
-@pytest.mark.parametrize(
-    "url", ["http://example.com:8080/x.png", "https://example.com:8443/x.png", "http://example.com:99999/"]
-)
-def test_port_outside_the_allowed_set_is_blocked_without_a_lookup(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    lookups: list[object] = []
-    monkeypatch.setattr(url_fetch.socket, "getaddrinfo", lambda *a, **k: lookups.append(a) or [])
-    with tempfile.TemporaryDirectory() as d, pytest.raises(url_fetch.BlockedURLError):
-        url_fetch.fetch_url_to_file(url, os.path.join(d, "out"), 1024, allowed_ports={80, 443})
-    assert lookups == []
-
-
-@pytest.mark.parametrize("url", ["http://example.invalid/x.png", "https://example.invalid/x.png"])
-def test_url_without_a_port_uses_its_scheme_default(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    lookups: list[object] = []
-
-    def nxdomain(*args: object, **kwargs: object) -> list[object]:
-        lookups.append(args)
-        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
-
-    monkeypatch.setattr(url_fetch.socket, "getaddrinfo", nxdomain)
-    with tempfile.TemporaryDirectory() as d, pytest.raises(url_fetch.BlockedURLError):
-        url_fetch.fetch_url_to_file(url, os.path.join(d, "out"), 1024, allowed_ports={80, 443})
-    # It got as far as the lookup, so the port check let it through.
-    assert len(lookups) == 1
-
-
-def test_redirect_to_a_port_outside_the_allowed_set_is_blocked(loopback_server: int) -> None:
-    with tempfile.TemporaryDirectory() as d, pytest.raises(url_fetch.BlockedURLError, match="port"):
-        url_fetch.fetch_url_to_file(
-            f"http://127.0.0.1:{loopback_server}/to-other-port",
-            os.path.join(d, "out"),
-            1024,
-            allow_private=True,
-            allowed_ports={loopback_server},
-        )
-    assert _Handler.hits == ["/to-other-port"]
-
-
 def test_resolver_failure_is_not_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     # EAI_AGAIN is the resolver failing, not the name being wrong: the client
     # should be told to try again (502), not that its URL is not allowed (400).
@@ -412,19 +334,17 @@ def test_resolver_failure_is_not_a_refusal(monkeypatch: pytest.MonkeyPatch) -> N
     assert excinfo.value.status_code == 502
 
 
-def test_port_is_checked_where_the_connection_is_made(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Whatever the URL text looked like to the earlier checks, the port that is
-    # about to be dialled is refused before anything is looked up.
-    lookups: list[object] = []
-    monkeypatch.setattr(url_fetch.socket, "getaddrinfo", lambda *a, **k: lookups.append(a) or [])
-    with url_fetch._Deadline(5) as deadline, pytest.raises(url_fetch.BlockedURLError, match="Port"):
-        url_fetch._open_socket("example.com", 8080, deadline, False, {80, 443})
-    assert lookups == []
-
-
 @pytest.mark.parametrize(
     "url",
-    ["http://example.com/a b.png", "http://example.com/a\nb.png", "http://exa mple.com/x.png", "http://[::1/x.png"],
+    [
+        "http://example.com/a b.png",
+        "http://example.com/a\nb.png",
+        "http://exa mple.com/x.png",
+        "http://[::1/x.png",
+        "http://example.com:99999/",
+        "http://example.com:0/",
+        "http://example.com:http/",
+    ],
 )
 def test_malformed_url_is_the_clients_mistake(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
     lookups: list[object] = []

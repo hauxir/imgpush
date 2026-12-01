@@ -4,10 +4,11 @@ Only http/https are allowed, and every connection (including each redirect hop)
 resolves the host, rejects any non-public address, and connects to exactly the
 address that was checked, so DNS rebinding cannot swap in an internal IP.
 
-The whole fetch (DNS, connects, TLS, headers, redirects and body) runs against
-one wall-clock deadline. DNS lookups stop being waited on when it runs out, and
-a watchdog shuts down every socket the fetch opened, which unblocks whatever
-read or handshake is in progress, however slowly the server is trickling bytes.
+The whole fetch (connects, TLS, headers, redirects and body) runs against one
+wall-clock deadline: a watchdog shuts down every socket the fetch opened, which
+unblocks whatever read or handshake is in progress, however slowly the server
+is trickling bytes. A DNS lookup cannot be interrupted, so it alone can run
+past the deadline, for as long as the system resolver allows.
 """
 
 import contextlib
@@ -21,35 +22,19 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Collection
-from typing import Any, Optional
+from typing import Any
 
 ALLOWED_SCHEMES = ("http", "https")
 # Upper bound for any single connect/recv.
 FETCH_TIMEOUT = 10
-# Wall-clock budget for the whole fetch: DNS, connects, TLS, redirects and body.
+# Wall-clock budget for the whole fetch: connects, TLS, redirects and body.
 # Kept well under nginx's 30s proxy_read_timeout: the image still has to be
 # processed after it arrives, and a fetch that used the full 30s would be
 # answered by nginx's own 504 instead of ours.
 FETCH_DEADLINE = 20
-# getaddrinfo cannot be cancelled, so a lookup that outlives its fetch keeps its
-# thread until the system resolver gives up. This caps how many can pile up.
-# Known trade-off: anyone who controls a nameserver that never answers can fill
-# every slot (the cap, like every limit here, is per worker process), and URL
-# uploads then fail until the system resolver times those
-# lookups out (resolv.conf timeout x attempts x nameservers; ~10-30s on glibc
-# defaults). File uploads are unaffected. A fetch that gives up on a lookup says
-# which thread is still running it (FetchError.pending_lookup), and app.py keeps
-# that client's fetch slot taken until the thread ends, so one address holds at
-# most MAX_CONCURRENT_URL_FETCHES_PER_IP of these and all clients together at
-# most MAX_CONCURRENT_URL_FETCHES. A deployment that cares more should point
-# the system resolver at a caching resolver with short timeouts.
-MAX_PENDING_LOOKUPS = 16
 USER_AGENT = "imgpush (+https://github.com/hauxir/imgpush)"
 
 logger = logging.getLogger("imgpush")
-
-_lookup_slots = threading.BoundedSemaphore(MAX_PENDING_LOOKUPS)
 
 # One context for every fetch: building it loads the CA bundle, and http.client
 # would otherwise build its own per connection. ALPN is pinned to HTTP/1.1
@@ -101,13 +86,9 @@ class FetchError(Exception):
 
     status_code is the HTTP status our own response should carry: the remote
     server failing is a bad gateway, not a mistake in the client's request.
-
-    pending_lookup is the thread of a DNS lookup the fetch stopped waiting for,
-    if there is one: it holds one of MAX_PENDING_LOOKUPS until it ends.
     """
 
     status_code = 502
-    pending_lookup: Optional[threading.Thread] = None
 
 
 class BlockedURLError(FetchError):
@@ -215,47 +196,6 @@ def _shutdown(sock: socket.socket) -> None:
 
 _AddrInfo = tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[Any, ...]]
 
-
-def _resolve(host: str, port: int, deadline: _Deadline) -> list[_AddrInfo]:
-    # getaddrinfo has no timeout of its own, so run it in a daemon thread and
-    # stop waiting when the deadline runs out (a timeout). Failing to resolve is reported
-    # the same way as resolving to an internal address, so the error can't be
-    # used to probe which internal hostnames exist.
-    slots = _lookup_slots
-    if not slots.acquire(timeout=deadline.timeout()):
-        raise FetchTimeoutError("Fetching the URL took too long")
-    result: list[list[_AddrInfo]] = []
-    errors: list[Exception] = []
-
-    def lookup() -> None:
-        try:
-            result.append(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
-        except (OSError, UnicodeError) as exc:
-            errors.append(exc)
-        finally:
-            slots.release()
-
-    thread = threading.Thread(target=lookup, daemon=True)
-    try:
-        thread.start()
-    except BaseException:
-        slots.release()
-        raise
-    thread.join(deadline.timeout())
-    if thread.is_alive():
-        # A resolver that is merely slow is not the client's URL being refused.
-        timed_out = FetchTimeoutError("Fetching the URL took too long")
-        timed_out.pending_lookup = thread
-        raise timed_out
-    if errors and not _is_no_such_host(errors[0]):
-        # The resolver itself failed (it is down, overloaded, unreachable), which
-        # says nothing about the name: worth retrying, not a refused URL.
-        raise FetchError("Could not look up the remote host")
-    if not result or not result[0]:
-        raise BlockedURLError(f"Could not resolve host: {host}")
-    return result[0]
-
-
 _NO_SUCH_HOST = frozenset(
     code
     for code in (
@@ -267,21 +207,32 @@ _NO_SUCH_HOST = frozenset(
 )
 
 
-def _is_no_such_host(exc: Exception) -> bool:
-    """Whether a failed lookup means the name has no address, as opposed to the resolver failing."""
-    if isinstance(exc, UnicodeError):
-        return True  # not a hostname that can be looked up at all
-    return isinstance(exc, socket.gaierror) and exc.errno in _NO_SUCH_HOST
+def _resolve(host: str, port: int) -> list[_AddrInfo]:
+    # getaddrinfo cannot be interrupted, so this is the one step the deadline
+    # does not cut short: a lookup takes as long as the system resolver allows
+    # (entrypoint.sh shortens that with RES_OPTIONS), and the fetch keeps its
+    # slot for all of it. Failing to resolve is reported the same way as
+    # resolving to an internal address, so the error can't be used to probe
+    # which internal hostnames exist.
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except UnicodeError as exc:
+        raise BlockedURLError(f"Not a hostname: {host}") from exc
+    except OSError as exc:
+        if isinstance(exc, socket.gaierror) and exc.errno in _NO_SUCH_HOST:
+            raise BlockedURLError(f"Could not resolve host: {host}") from exc
+        # The resolver itself failed (it is down, overloaded, unreachable), which
+        # says nothing about the name: worth retrying, not a refused URL.
+        raise FetchError("Could not look up the remote host") from exc
+    if not infos:
+        raise BlockedURLError(f"Could not resolve host: {host}")
+    return infos
 
 
-def _open_socket(
-    host: str, port: int, deadline: _Deadline, allow_private: bool, allowed_ports: Optional[Collection[int]]
-) -> socket.socket:
-    # The check that counts: this is the port about to be connected to, as
-    # http.client parsed it. The checks on the URL text only fail sooner.
-    if allowed_ports is not None and port not in allowed_ports:
-        raise BlockedURLError("Port is not allowed")
-    infos = _resolve(host, port, deadline)
+def _open_socket(host: str, port: int, deadline: _Deadline, allow_private: bool) -> socket.socket:
+    if not 0 < port < 65536:
+        raise BlockedURLError("URL is not valid")
+    infos = _resolve(host, port)
     if not allow_private:
         for info in infos:
             if not is_public_address(str(info[4][0])):
@@ -305,41 +256,22 @@ def _open_socket(
 
 
 class _HTTPConnection(http.client.HTTPConnection):
-    def __init__(
-        self,
-        host: str,
-        *,
-        deadline: _Deadline,
-        allow_private: bool,
-        allowed_ports: Optional[Collection[int]],
-        **kwargs: Any,
-    ) -> None:
+    """Connects only to an address that has just been checked."""
+
+    def __init__(self, host: str, *, deadline: _Deadline, allow_private: bool, **kwargs: Any) -> None:
         super().__init__(host, **kwargs)
         self._deadline = deadline
         self._allow_private = allow_private
-        self._allowed_ports = allowed_ports
 
     def connect(self) -> None:
-        self.sock = _open_socket(self.host, self.port, self._deadline, self._allow_private, self._allowed_ports)
+        self.sock = _open_socket(self.host, self.port, self._deadline, self._allow_private)
 
 
-class _HTTPSConnection(http.client.HTTPSConnection):
-    def __init__(
-        self,
-        host: str,
-        *,
-        deadline: _Deadline,
-        allow_private: bool,
-        allowed_ports: Optional[Collection[int]],
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(host, context=_SSL_CONTEXT, **kwargs)
-        self._deadline = deadline
-        self._allow_private = allow_private
-        self._allowed_ports = allowed_ports
+class _HTTPSConnection(_HTTPConnection):
+    default_port = http.client.HTTPS_PORT
 
     def connect(self) -> None:
-        sock = _open_socket(self.host, self.port, self._deadline, self._allow_private, self._allowed_ports)
+        sock = _open_socket(self.host, self.port, self._deadline, self._allow_private)
         try:
             # wrap_socket detaches the plain socket, so hand the watchdog the TLS
             # socket before the handshake starts.
@@ -356,91 +288,42 @@ class _HTTPSConnection(http.client.HTTPSConnection):
         self.sock = tls_sock
 
 
-class _HTTPHandler(urllib.request.HTTPHandler):
-    def __init__(self, deadline: _Deadline, allow_private: bool, allowed_ports: Optional[Collection[int]]) -> None:
+class _Handler(urllib.request.AbstractHTTPHandler):
+    def __init__(self, deadline: _Deadline, allow_private: bool) -> None:
         super().__init__()
-        self._deadline = deadline
-        self._allow_private = allow_private
-        self._allowed_ports = allowed_ports
+        self._conn_args: dict[str, Any] = {"deadline": deadline, "allow_private": allow_private}
 
     def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        def make(host: str, **kwargs: Any) -> _HTTPConnection:
-            return _HTTPConnection(
-                host,
-                deadline=self._deadline,
-                allow_private=self._allow_private,
-                allowed_ports=self._allowed_ports,
-                **kwargs,
-            )
-
-        return self.do_open(make, req)  # pyright: ignore[reportArgumentType]
-
-
-class _HTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, deadline: _Deadline, allow_private: bool, allowed_ports: Optional[Collection[int]]) -> None:
-        super().__init__()
-        self._deadline = deadline
-        self._allow_private = allow_private
-        self._allowed_ports = allowed_ports
+        return self.do_open(_HTTPConnection, req, **self._conn_args)  # pyright: ignore[reportArgumentType]
 
     def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        def make(host: str, **kwargs: Any) -> _HTTPSConnection:
-            return _HTTPSConnection(
-                host,
-                deadline=self._deadline,
-                allow_private=self._allow_private,
-                allowed_ports=self._allowed_ports,
-                **kwargs,
-            )
+        return self.do_open(_HTTPSConnection, req, **self._conn_args)  # pyright: ignore[reportArgumentType]
 
-        return self.do_open(make, req)  # pyright: ignore[reportArgumentType]
-
-
-def _port_allowed(parsed: urllib.parse.SplitResult, allowed_ports: Optional[Collection[int]]) -> bool:
-    try:
-        port = parsed.port
-    except ValueError:
-        return False  # not a port number at all
-    if allowed_ports is None:
-        return True
-    if port is None:
-        port = 443 if parsed.scheme.lower() == "https" else 80
-    return port in allowed_ports
+    http_request = https_request = urllib.request.AbstractHTTPHandler.do_request_
 
 
 class _RedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, allowed_ports: Optional[Collection[int]]) -> None:
-        super().__init__()
-        self._allowed_ports = allowed_ports
-
     def http_error_302(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
         # The stdlib rejects most foreign schemes itself but lets ftp through
         # (and reports the rest as an HTTP error), so check the target first.
         location = headers.get("location") or headers.get("uri")
         if location:
             target = urllib.parse.urljoin(req.full_url, location)
-            parsed = urllib.parse.urlsplit(target)
-            if parsed.scheme.lower() not in ALLOWED_SCHEMES:
+            if urllib.parse.urlsplit(target).scheme.lower() not in ALLOWED_SCHEMES:
                 fp.close()
                 raise BlockedURLError("Redirect to a non-http(s) URL")
-            if not _port_allowed(parsed, self._allowed_ports):
-                fp.close()
-                raise BlockedURLError("Redirect to a port that is not allowed")
         return super().http_error_302(req, fp, code, msg, headers)
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-def _build_opener(
-    deadline: _Deadline, allow_private: bool, allowed_ports: Optional[Collection[int]]
-) -> urllib.request.OpenerDirector:
+def _build_opener(deadline: _Deadline, allow_private: bool) -> urllib.request.OpenerDirector:
     # Built by hand rather than with build_opener() so that no file/ftp/data
     # handlers and no environment proxy handler are registered.
     opener = urllib.request.OpenerDirector()
     for handler in (
-        _HTTPHandler(deadline, allow_private, allowed_ports),
-        _HTTPSHandler(deadline, allow_private, allowed_ports),
-        _RedirectHandler(allowed_ports),
+        _Handler(deadline, allow_private),
+        _RedirectHandler(),
         urllib.request.HTTPDefaultErrorHandler(),
         urllib.request.HTTPErrorProcessor(),
     ):
@@ -450,15 +333,8 @@ def _build_opener(
     return opener
 
 
-def _download(
-    url: str,
-    dest_path: str,
-    max_bytes: int,
-    deadline: _Deadline,
-    allow_private: bool,
-    allowed_ports: Optional[Collection[int]],
-) -> None:
-    with _build_opener(deadline, allow_private, allowed_ports).open(url, timeout=FETCH_TIMEOUT) as response:
+def _download(url: str, dest_path: str, max_bytes: int, deadline: _Deadline, allow_private: bool) -> None:
+    with _build_opener(deadline, allow_private).open(url, timeout=FETCH_TIMEOUT) as response:
         content_length = response.headers.get("Content-Length", "")
         if content_length.isdigit() and int(content_length) > max_bytes:
             raise TooLargeError("Remote file is too large")
@@ -471,19 +347,11 @@ def _download(
                 f.write(chunk)
 
 
-def fetch_url_to_file(
-    url: object,
-    dest_path: str,
-    max_bytes: int,
-    *,
-    allow_private: bool = False,
-    allowed_ports: Optional[Collection[int]] = None,
-) -> None:
+def fetch_url_to_file(url: object, dest_path: str, max_bytes: int, *, allow_private: bool = False) -> None:
     """Download an http(s) URL to dest_path.
 
     Unless allow_private is set, only hosts that resolve exclusively to public
-    addresses are fetched. allowed_ports, when given, is the set of ports the
-    URL and every redirect target may name; None allows any. Raises BlockedURLError if the URL is not allowed,
+    addresses are fetched. Raises BlockedURLError if the URL is not allowed,
     FetchError for any other failure. On failure dest_path may hold a partial
     download; the caller owns cleaning it up.
     """
@@ -495,12 +363,10 @@ def fetch_url_to_file(
         raise BlockedURLError("URL is not valid") from exc
     if parsed.scheme.lower() not in ALLOWED_SCHEMES or not parsed.hostname:
         raise BlockedURLError("Only http and https URLs are allowed")
-    if not _port_allowed(parsed, allowed_ports):
-        raise BlockedURLError("Port is not allowed")
 
     with _Deadline(FETCH_DEADLINE) as deadline:
         try:
-            _download(url, dest_path, max_bytes, deadline, allow_private, allowed_ports)
+            _download(url, dest_path, max_bytes, deadline, allow_private)
         except FetchError:
             raise
         except Exception as exc:

@@ -15,6 +15,11 @@ export NUMEXPR_NUM_THREADS=1
 export MALLOC_MMAP_THRESHOLD_=65536
 export MALLOC_TRIM_THRESHOLD_=131072
 
+# A DNS lookup cannot be interrupted, so a URL upload naming a host whose
+# nameserver never answers holds its slot until the resolver gives up. glibc's
+# default is 5s x 2 attempts per nameserver; this shortens it.
+export RES_OPTIONS="${RES_OPTIONS:-timeout:2 attempts:2}"
+
 # TRUSTED_PROXIES: addresses or CIDR ranges (comma or space separated) of the
 # reverse proxies in front of this container. Only requests from those may say
 # who the real client is, via X-Forwarded-For; from anyone else the header is
@@ -36,7 +41,7 @@ if [ -n "${TRUSTED_PROXIES:-}" ]; then
         echo "real_ip_recursive on;"
     } >> /etc/nginx/imgpush.d/realip.conf
 else
-    echo "TRUSTED_PROXIES is not set: if imgpush is behind a reverse proxy, every client counts as the proxy's address and they all share one set of per-IP limits (except the cap on concurrent URL uploads, which is not applied to a private address until TRUSTED_PROXIES is set)." >&2
+    echo "TRUSTED_PROXIES is not set: if imgpush is behind a reverse proxy, every client counts as the proxy's address and they all share one set of per-IP limits." >&2
 fi
 
 echo "Starting uvicorn with $WORKERS workers"

@@ -203,9 +203,7 @@ class TestUploadEndpoint:
     ):
         written: list[str] = []
 
-        def partial_fetch(
-            url: object, dest_path: str, max_bytes: int, *, allow_private: bool = False, allowed_ports: object = None
-        ) -> None:
+        def partial_fetch(url: object, dest_path: str, max_bytes: int, *, allow_private: bool = False) -> None:
             with open(dest_path, "wb") as f:
                 f.write(b"partial")
             written.append(dest_path)
@@ -222,9 +220,7 @@ class TestUploadEndpoint:
     def test_upload_by_url_passes_allow_private_setting(self, client, temp_dirs, monkeypatch, setting, expected):
         seen: list[bool] = []
 
-        def fake_fetch(
-            url: object, dest_path: str, max_bytes: int, *, allow_private: bool = False, allowed_ports: object = None
-        ) -> None:
+        def fake_fetch(url: object, dest_path: str, max_bytes: int, *, allow_private: bool = False) -> None:
             seen.append(allow_private)
             raise url_fetch.FetchError("stop")
 
@@ -243,11 +239,13 @@ class TestUploadEndpoint:
         assert not called
 
     def test_upload_by_url_rejected_when_all_slots_busy(self, client, temp_dirs, monkeypatch):
+        import collections
+
         import app as app_module
 
         called: list[str] = []
         monkeypatch.setattr(url_fetch, "fetch_url_to_file", lambda *a, **k: called.append("fetch"))
-        monkeypatch.setattr(app_module, "_url_fetches_in_flight", 8)
+        monkeypatch.setattr(app_module, "_url_fetches_per_ip", collections.Counter({"a": 2, "b": 2, "c": 2, "d": 2}))
         monkeypatch.setattr("settings.MAX_CONCURRENT_URL_FETCHES", 8)
         response = client.post("/", json={"url": "https://example.com/x.png"})
         assert response.status_code == 503
@@ -267,44 +265,6 @@ class TestUploadEndpoint:
         assert response.status_code == 429
         assert called == []
 
-    @pytest.mark.parametrize(
-        ("trusted_proxies", "client_ip", "capped"),
-        [
-            # A private peer with no proxy declared is taken to be the proxy.
-            (None, "172.17.0.1", False),
-            (None, "127.0.0.1", False),
-            (None, "fd00:0:0:1::/64", False),
-            (None, "203.0.113.7", False),  # documentation range: not a public address either
-            (None, "93.184.216.34", True),
-            (None, "2a01:4f8:1:2::/64", True),
-            (None, "testclient", True),
-            ("172.16.0.0/12", "172.17.0.1", True),
-            ("172.16.0.0/12", "93.184.216.34", True),
-        ],
-    )
-    def test_per_ip_cap_skips_an_undeclared_proxy(self, monkeypatch, trusted_proxies, client_ip, capped):
-        import app as app_module
-
-        monkeypatch.setattr("settings.TRUSTED_PROXIES", trusted_proxies)
-        assert app_module._per_ip_cap_applies(client_ip) is capped
-
-    def test_upload_by_url_from_undeclared_proxy_is_held_to_the_overall_cap_only(self, client, temp_dirs, monkeypatch):
-        import collections
-
-        import app as app_module
-
-        def failing_fetch(*args, **kwargs):
-            raise url_fetch.FetchError("stop")
-
-        monkeypatch.setattr(url_fetch, "fetch_url_to_file", failing_fetch)
-        monkeypatch.setattr("settings.TRUSTED_PROXIES", None)
-        monkeypatch.setattr("settings.MAX_CONCURRENT_URL_FETCHES_PER_IP", 2)
-        monkeypatch.setattr(app_module, "client_key", lambda request: "172.17.0.1")
-        monkeypatch.setattr(app_module, "_url_fetches_per_ip", collections.Counter({"172.17.0.1": 2}))
-        response = client.post("/", json={"url": "https://example.com/x.png"})
-        assert response.status_code == 502
-        assert app_module._url_fetches_per_ip == {"172.17.0.1": 2}
-
     def test_upload_by_url_releases_slot_afterwards(self, client, temp_dirs, monkeypatch):
         import app as app_module
 
@@ -313,37 +273,7 @@ class TestUploadEndpoint:
 
         monkeypatch.setattr(url_fetch, "fetch_url_to_file", failing_fetch)
         client.post("/", json={"url": "https://example.com/x.png"})
-        assert app_module._url_fetches_in_flight == 0
         assert not app_module._url_fetches_per_ip
-
-    def test_slot_stays_taken_while_an_abandoned_dns_lookup_runs(self):
-        import asyncio
-        import threading
-
-        import app as app_module
-
-        release = threading.Event()
-        lookup = threading.Thread(target=release.wait, args=(30,), daemon=True)
-        lookup.start()
-        error = url_fetch.FetchTimeoutError("Fetching the URL took too long")
-        error.pending_lookup = lookup
-
-        async def scenario() -> None:
-            with pytest.raises(url_fetch.FetchTimeoutError), app_module._url_fetch_slot("93.184.216.34"):
-                raise error
-            await asyncio.sleep(0.5)
-            assert app_module._url_fetches_in_flight == 1
-            assert app_module._url_fetches_per_ip == {"93.184.216.34": 1}
-            release.set()
-            lookup.join(5)
-            await asyncio.sleep(0.6)
-            assert app_module._url_fetches_in_flight == 0
-            assert not app_module._url_fetches_per_ip
-
-        try:
-            asyncio.run(scenario())
-        finally:
-            release.set()
 
     def test_upload_by_url_logs_why_it_was_refused(self, client, temp_dirs, monkeypatch, caplog):
         def blocked_fetch(*args, **kwargs):
@@ -354,22 +284,6 @@ class TestUploadEndpoint:
             response = client.post("/", json={"url": "https://intranet.example/x.png"})
         assert response.json() == {"detail": "URL not allowed"}
         assert "Host resolves to a non-public address: intranet.example" in caplog.text
-
-    @pytest.mark.parametrize(
-        ("setting", "expected"),
-        [([80, 443], {80, 443}), ([8080], {8080}), (None, None)],
-    )
-    def test_upload_by_url_passes_allowed_ports_setting(self, client, temp_dirs, monkeypatch, setting, expected):
-        seen: list[object] = []
-
-        def fake_fetch(*args: object, allowed_ports: object = None, **kwargs: object) -> None:
-            seen.append(allowed_ports)
-            raise url_fetch.FetchError("stop")
-
-        monkeypatch.setattr("settings.URL_UPLOAD_PORTS", setting)
-        monkeypatch.setattr(url_fetch, "fetch_url_to_file", fake_fetch)
-        client.post("/", json={"url": "https://example.com/x.png"})
-        assert seen == [expected]
 
     @pytest.mark.parametrize(
         ("address", "key"),
