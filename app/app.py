@@ -149,6 +149,22 @@ app.add_middleware(
 )
 
 
+# Sent with every stored file. Uploads come from anyone and are served from
+# this origin, and an SVG is stored as uploaded, so opening one directly would
+# run whatever script it carries. "sandbox" makes the browser treat the file as
+# a document from an origin of its own with scripts, forms and popups off; the
+# rest keeps it from loading anything but itself and data: URIs. None of this
+# applies to a file embedded with <img>, which never runs scripts anyway.
+# nosniff holds the browser to the Content-Type we send.
+# nginx.conf repeats these for files it serves through X-Accel-Redirect.
+SERVED_FILE_HEADERS = {
+    "Content-Security-Policy": (
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; font-src data:"
+    ),
+    "X-Content-Type-Options": "nosniff",
+}
+
+
 class HeaderMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Any) -> Response:
         response: Response = await call_next(request)
@@ -363,7 +379,7 @@ def get_image(
                     os.remove(tmp_resized)
 
         resized_path = cache_storage.get_local_path(resized_filename)
-        return FileResponse(resized_path, headers={"X-Sendfile": resized_path})
+        return FileResponse(resized_path, headers={"X-Sendfile": resized_path, **SERVED_FILE_HEADERS})
 
     local_path = image_storage.get_local_path(filename)
-    return FileResponse(local_path, headers={"X-Sendfile": local_path})
+    return FileResponse(local_path, headers={"X-Sendfile": local_path, **SERVED_FILE_HEADERS})
