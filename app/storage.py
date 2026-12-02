@@ -54,6 +54,10 @@ class LocalStorageBackend(StorageBackend):
         dest = self._full_path(key)
         if local_path != dest:
             shutil.move(local_path, dest)
+        # The move keeps the source's mode, and a resized image comes from
+        # mkstemp, which makes it 0600. nginx serves stored files as its own
+        # user, so it could not read those and answered 403.
+        os.chmod(dest, 0o644)
 
     def delete_file(self, key: str) -> None:
         os.remove(self._full_path(key))

@@ -352,6 +352,18 @@ class TestGetImageEndpoint:
         response = client.get("/nonexistent.png")
         assert response.status_code == 404
 
+    def test_resized_image_is_readable_by_nginx(self, client, temp_dirs, monkeypatch):
+        from wand.image import Image
+
+        monkeypatch.setattr("settings.VALID_SIZES", [100])
+        with Image(width=10, height=10, background="red") as img:
+            img.save(filename=os.path.join(temp_dirs["images"], "red.png"))
+
+        assert client.get("/red.png?w=100").status_code == 200
+
+        cached = os.path.join(temp_dirs["cache"], "red_100x.png")
+        assert os.stat(cached).st_mode & 0o004
+
 
 @pytest.fixture
 def reset_rate_limiter():
