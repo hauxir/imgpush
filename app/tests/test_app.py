@@ -348,6 +348,38 @@ class TestGetImageEndpoint:
         assert response.status_code == 200
         assert response.content == test_content
 
+    def test_served_svg_cannot_run_script(self, client, temp_dirs, monkeypatch):
+        monkeypatch.setattr("settings.NUDE_FILTER_MAX_THRESHOLD", None)
+
+        svg_data = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(document.domain)</script></svg>'
+        filename = client.post("/", files={"file": ("x.svg", svg_data, "image/svg+xml")}).json()["filename"]
+
+        response = client.get(f"/{filename}")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("image/svg+xml")
+        directives = [d.strip() for d in response.headers["content-security-policy"].split(";")]
+        assert "sandbox" in directives
+        assert "default-src 'none'" in directives
+        assert not any(d.startswith("script-src") for d in directives)
+        assert response.headers["x-content-type-options"] == "nosniff"
+
+    def test_resized_image_is_served_sandboxed(self, client, temp_dirs, monkeypatch):
+        from wand.image import Image
+
+        monkeypatch.setattr("settings.VALID_SIZES", [100])
+        with Image(width=10, height=10, background="red") as img:
+            img.save(filename=os.path.join(temp_dirs["images"], "red.png"))
+
+        response = client.get("/red.png?w=100")
+        assert response.status_code == 200
+        assert "sandbox" in response.headers["content-security-policy"]
+        assert response.headers["x-content-type-options"] == "nosniff"
+
+    def test_upload_form_is_not_sandboxed(self, client, monkeypatch):
+        # The sandbox would stop the form from submitting.
+        monkeypatch.setattr("settings.HIDE_UPLOAD_FORM", False)
+        assert "content-security-policy" not in client.get("/").headers
+
     def test_get_nonexistent_image_returns_404(self, client, temp_dirs):
         response = client.get("/nonexistent.png")
         assert response.status_code == 404
