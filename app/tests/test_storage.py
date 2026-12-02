@@ -44,6 +44,16 @@ class TestLocalStorageBackend:
             if os.path.exists(src_path):
                 os.remove(src_path)
 
+    def test_uploaded_file_is_readable_by_other_users(self, storage):
+        # nginx serves stored files as its own user; mkstemp makes them 0600.
+        backend, base_dir = storage
+        fd, src_path = tempfile.mkstemp()
+        os.close(fd)
+
+        backend.upload_from_path(src_path, "resized.png")
+
+        assert os.stat(os.path.join(base_dir, "resized.png")).st_mode & 0o777 == 0o644
+
     def test_list_files(self, storage):
         backend, _ = storage
         backend.write_file("abc.png", b"1")
